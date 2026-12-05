@@ -9,7 +9,7 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Administrator\Desktop\ccc\ccc\ahk-hub\tools\regress\run-all.ps1"
 ```
 
-约 12 分钟，输出每个检查项 PASS/FAIL，最后一行是失败数（0 = 全过）。也可以只跑一个场景：
+约 6 分钟（2026-12-05 实测；机器忙时更长），输出每个检查项 PASS/FAIL，结尾是 `part N result: … (N checks)`，最后一行是失败数（0 = 全过）。每一组都带"应有几条断言"的数，少跑一条（比如某条 `Check` 调用自己出错了）会报 `!! only N of the expected M checks gave a verdict` 并以退出码 99 结束——**结尾的 ALL PASS 只在检查项条数也对得上时才算数**。也可以只跑一个场景：
 
 ```powershell
 .\regress2.ps1 -Only S8        # 场景名见下表
@@ -17,7 +17,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Administrator\Desk
 
 ## 它怎么做到隔离的
 
-- 被测 Hub 是 `%TEMP%\ahk-hub-review\hubtest\` 下的一份副本（`setup-hubtest.py` 从项目目录拷贝当前脚本并生成测试用 ini、子程序、一个用 Ahk2Exe 编译的测试 exe）。Hub 的单实例是按脚本路径区分的，所以和实机 Hub 互不影响。
+- 被测 Hub 是 `%TEMP%\ahk-hub-review\hubtest\` 下的一份副本（`setup-hubtest.py` **每次都从项目目录重新拷贝当前脚本**，并生成测试用 ini、子程序、一个用 Ahk2Exe 编译的测试 exe）。Hub 的单实例是按脚本路径区分的，所以和实机 Hub 互不影响。
 - 自启迁移 / 回滚相关操作通过三个测试钩子环境变量指到沙箱：`AHKHUB_RUN_KEY`（→ `HKCU\Software\AHKHubTest\Run`）、`AHKHUB_RUN_VALUE`、`AHKHUB_STARTUP_DIR`。正常使用 Hub 时不要设置这些变量。
 - 进程匹配只认"命令行里带测试目录的 AutoHotkey64.exe / tests 目录下的 exe"，不会误杀别的 AHK 脚本。
 - 管理页是通过窗口消息操作的（打开后立刻隐藏），托盘菜单会真实弹出约 1 秒再发 ESC 关闭——跑的时候别正好在托盘附近点鼠标。
@@ -39,17 +39,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Administrator\Desk
 | S12 | 代理弹出子程序原生菜单，菜单关闭后立刻协调自启项；协调前先备份；回滚还原的是被收回的那个值 |
 | S13 | 托盘菜单：右键时重建、圆点实时；全部停止 / 全部启动 |
 | S14 | 真实右键消息序列连开 12 次，菜单每次都完整（回归 2026-12-04 发现的残缺菜单竞态） |
+| S15 | 托盘菜单「Hub 开机自启」开关：开 / 关两向、关之前先确认（答"否"什么都不变）、选择落盘到 ini、`--autostart` 重启不会把关掉的补回来、关着时不接管子程序的自启项、重新打开时立刻协调、被外部删掉的自启项下次启动仍会自愈 |
+| S16 | 托盘菜单的**程序行**真的点下去：两行各弹出各自程序的菜单（不是同一个，也不报错）、日志按点击顺序点名、重建后再点仍然正确；程序已停的行和配置错误的行只提示、不抛异常 |
 
 ## 改了 Hub 之后
 
 1. 跑一遍 `run-all.ps1`。
 2. 新加的行为补一个场景（断言写在日志、进程命令行、注册表沙箱上，不要靠截图）。
 3. 加载期检查别用 `/Validate`（会被加载期 Warning 挂死），用 `dump-dialog.ps1` 这种"起得来就自己退出"的方式。
+4. 别手工往测试目录里放脚本：套件每次从项目目录拷贝，测试目录里留下的旧副本不会被用到（2026-12-04 之前的版本会，等于可能测的是旧代码）。
 
 ## 写测试时踩过的坑
 
 - AHK 的 MsgBox"确定"按钮控件 ID 是 **2**，不是 IDOK(1)；给弹框发 `WM_COMMAND IDOK` 没反应，要么按真实按钮点，要么用 `YesNo` 框的 6 / 7。
 - 托盘菜单每次重建（`A_TrayMenu.Delete()` + `Add`）后菜单项的命令 ID 全变，发 `WM_COMMAND` 前要从**当前**菜单里取。
+- 菜单项的勾选态用 `GetMenuState(…, MF_BYPOSITION) & MF_CHECKED` 读（`hg.ps1` 里的 `MenuChecked`）；`GetMenuStringW` 只给文字。
+- `setup-hubtest.py` 原先不拷贝脚本、依赖测试目录里已有的副本：清过临时目录后套件直接跑不起来，更糟的是可能测到旧副本（已修，见上）。
 - 从别的进程选 ListView 的行别用坐标点击（表头高度、DPI 都会算错），用 `LVM_SETITEMSTATE` 写进目标进程。
 - PowerShell 的 `$Args` 是自动变量，不能当参数名；输出重定向到文件后是 GBK。
 - PowerShell 脚本含中文必须带 UTF-8 BOM，用 `sed -i` 改文件会把 BOM 弄丢。
+- **断言函数的参数不能声明成 `[bool]`**：2026-12-05 把 S12 的一个布尔换成了菜单窗口句柄（IntPtr），`Check([bool]$Cond)` 当场参数绑定失败——在 `ErrorActionPreference = 'Continue'` 下这只是一条语句级错误，断言没执行、失败计数没加，整轮照样打出 `ALL PASS`（实际少了一条，是逐场景数 PASS 行才发现的）。现在 `Check` 的条件参数不声明类型、函数内自己转，并且每组都有检查项计数对账。另外 `[bool][IntPtr]::Zero` 是 `True`，判断"没有窗口"只能写 `$null -eq $x`。
+- **"菜单里有这一项"不等于"这一项能用"**：2026-12-05 之前 S13 只断言程序行的文字和圆点，真正点下去的只有命令行，程序行的菜单代理走的是管理页按钮那条路。结果托盘里的程序行从 0.1.0 起点了就没反应（闭包捕获了 `for` 的循环变量，见 README 坑 41），套件一直是绿的。每个用户能点的入口都要至少真实激活一次，断言写在日志上（`[程序名] 代理弹出菜单`）。
+- 新写的场景先在**还有 bug 的脚本**上跑一遍、确认它真的会红，再看修复后变绿；否则不知道它有没有抓到东西的能力（S16 就是这么验证的：修复前 6 项红，日志里 5 条 `未捕获异常`）。
+- **有人在用电脑时，弹出来的菜单会被点掉**（2026-12-05 实测：每七八秒点一下鼠标的人在操作，S14 的 12 次里漏了 2 次，Hub 本身没有任何错误）。菜单都弹在光标处，一次点击就能把它收走。所以套件里弹托盘菜单统一走 `Open-TrayMenu`：每 15 ms 查一次菜单窗口（`Wait-Until` 的 250 ms 会漏掉刚开就被收走的菜单）；某次尝试期间如果检测到真实键鼠输入而菜单没出现，不算 Hub 的错——重试，最多 3 次，只在输出里记一条 `NOTE: N attempt(s) … disturbed by real user input`；**完全没有人工输入时菜单仍不出现才算失败**。子程序弹出的原生菜单用 `Wait-MenuWin`（同样 15 ms 轮询）。即便如此，跑的时候尽量别操作鼠标：省时间，也免得你的点击落到测试菜单上。

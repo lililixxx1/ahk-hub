@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Continue'
 $script:T = Join-Path $env:TEMP 'ahk-hub-review\hubtest'
 $script:AHK = 'D:\software\AHK\v2\AutoHotkey64.exe'
 $script:FAIL = 0
+$script:CHECKS = 0       # verdicts actually given; run-all.ps1 compares it with the expected total
 
 Add-Type -TypeDefinition @"
 using System;
@@ -146,8 +147,16 @@ function Read-Marker([string]$Name) {
     return $null
 }
 
-function Check([string]$Name, [bool]$Cond, [string]$Detail = '') {
-    if ($Cond) { Write-Host ('PASS  ' + $Name) } else { $script:FAIL++; Write-Host ('FAIL  ' + $Name + $(if ($Detail) { '  <<< ' + $Detail } else { '' })) }
+# The condition is NOT declared [bool] on purpose: an argument that PowerShell cannot convert (e.g. a window handle)
+# makes the whole call fail to bind, the check is then skipped without being counted, and the run still ends with
+# "ALL PASS" (2026-12-05: S12's first check vanished exactly like that). $null / $false / 0 / a zero handle = false.
+function Check([string]$Name, $Cond, [string]$Detail = '') {
+    if ($null -eq $Cond) { $ok = $false }
+    elseif ($Cond -is [bool]) { $ok = $Cond }
+    elseif ($Cond -is [IntPtr]) { $ok = ($Cond -ne [IntPtr]::Zero) }
+    else { $ok = [bool]$Cond }
+    $script:CHECKS++
+    if ($ok) { Write-Host ('PASS  ' + $Name) } else { $script:FAIL++; Write-Host ('FAIL  ' + $Name + $(if ($Detail) { '  <<< ' + $Detail } else { '' })) }
 }
 
 function Wait-Until([scriptblock]$Cond, [int]$TimeoutMs = 10000) {

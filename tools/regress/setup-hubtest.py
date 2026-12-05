@@ -15,8 +15,10 @@ os.makedirs(os.path.join(T, 'backup'), exist_ok=True)
 os.makedirs(os.path.join(T, 'sandbox-startup'), exist_ok=True)
 shutil.copyfile(os.path.join(REAL, 'icons', 'hub.ico'), os.path.join(T, 'icons', 'hub.ico'))
 
-# main script -> UTF-8 with BOM + CRLF
+# main script: always take the CURRENT project script (never trust a copy left in the test bed: a stale one
+# would make the whole suite pass against code that is not what gets deployed), then UTF-8 with BOM + CRLF
 p = os.path.join(T, 'ahk-hub.ahk')
+shutil.copyfile(os.path.join(REAL, 'ahk-hub.ahk'), p)
 b = open(p, 'rb').read().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
 if not b.startswith(b'\xef\xbb\xbf'):
     b = b'\xef\xbb\xbf' + b

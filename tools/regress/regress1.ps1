@@ -1,4 +1,4 @@
-﻿param([string]$Only = 'S2,S3,S4,S5,S6')
+﻿param([string]$Only = 'S2,S3,S4,S5,S6', [int]$ExpectedChecks = 0)
 # Isolated regression for the revised AHK Hub (part 1): single instance, adoption, conversion, exe env, watchdog.
 . "$PSScriptRoot\h.ps1"
 $T = $script:T
@@ -126,5 +126,9 @@ if (Want 'S6') {
   Stop-TestBed
 }
 
-Write-Host ("`n==== part 1 result: " + $(if ($script:FAIL -eq 0) { 'ALL PASS' } else { $script:FAIL.ToString() + ' FAILED' }) + ' ====')
+Write-Host ("`n==== part 1 result: " + $(if ($script:FAIL -eq 0) { 'ALL PASS' } else { $script:FAIL.ToString() + ' FAILED' }) + ' (' + $script:CHECKS + ' checks) ====')
+if ($ExpectedChecks -gt 0 -and $script:CHECKS -ne $ExpectedChecks) {
+    Write-Host ("!! only {0} of the expected {1} checks gave a verdict: a Check call did not run (look for an error above)" -f $script:CHECKS, $ExpectedChecks)
+    if ($script:FAIL -eq 0) { exit 99 }      # not a FAIL count: run-all.ps1 reports it separately
+}
 exit $script:FAIL

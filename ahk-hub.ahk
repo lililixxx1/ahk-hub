@@ -21,7 +21,7 @@ Persistent
 ; ============================================================
 
 APP_TITLE := "AHK Hub"
-VERSION := "0.1.1"
+VERSION := "0.1.3"
 
 ; 第二实例 → 首实例 的转发消息号（WM_APP+1）：wParam=1 表示"打开管理页"
 HUB_MSG := 0x8001
@@ -430,7 +430,7 @@ LoadConfig() {
 ValidateHub(hub) {
     global gHubCfg
 
-    known := Map("Hotkey", 1, "WatchInterval", 1, "BreakerCount", 1, "BreakerWindow", 1, "StableSec", 1, "OnHubExit", 1)
+    known := Map("Hotkey", 1, "WatchInterval", 1, "BreakerCount", 1, "BreakerWindow", 1, "StableSec", 1, "OnHubExit", 1, "Autostart", 1)
     for k in hub
         if !known.Has(k)
             Log("[Hub] 忽略未知配置项: " k)
@@ -465,6 +465,10 @@ ValidateHub(hub) {
         return false
     }
     gHubCfg["OnHubExit"] := exitMode
+
+    ; Hub 自己要不要开机自启。缺省 = 开；只有明确写 0 才算"用户关掉了"（托盘菜单的「Hub 开机自启」改写的就是这一项）。
+    ; 2026-12-04 用户反馈加上：原来 Hub 只会在迁移时写一次自启项，没有任何开关，被卫士类软件删掉后也没处看、没处开。
+    gHubCfg["Autostart"] := !(hub.Has("Autostart") && Trim(hub["Autostart"]) = "0")
 
     return true
 }
@@ -886,7 +890,7 @@ TokenizeCmdLine(cmd) {
 }
 
 PrintStatus() {
-    global gProgs
+    global gProgs, gHubCfg
     out := "纳管程序清单：`n"
     for p in gProgs {
         st := FindProc(p)
@@ -901,6 +905,7 @@ PrintStatus() {
             . (st.Phase = "Running" ? (st.Managed ? "  受管" : "  未受管") : "")
             . (st.Note != "" ? "  （" st.Note "）" : "") "`n"
     }
+    out .= "Hub 自启项: " (HubAutostartExists() ? "有" : "无") "  （配置 [Hub] Autostart=" (gHubCfg["Autostart"] ? "1" : "0") "）`n"
     Log(out)
     ; 没有任何 GUI 时让用户能看到结果：写一个状态文件
     try FileDelete(A_ScriptDir "\logs\last-status.txt")
@@ -1324,6 +1329,15 @@ CloseAnyStrayMenu() {
 ; 段 F：托盘
 ; ============================================================
 
+; 给托盘菜单的某一行做回调：点这一行 = 弹这个程序的原生菜单。
+; 必须经一次函数调用把程序对象交给闭包。2026-12-05 实测（AHK 2.0.30）：闭包直接捕获 for 的循环变量，
+; 循环一结束该变量就被清空，点任何一行都报 "This local variable has not been assigned a value"
+; （托盘里的程序行从上线起就没弹过菜单）；在循环体里另外赋值也不行——各行闭包共享同一个变量，
+; 全指向最后一个程序。每次函数调用有自己的参数变量，闭包捕获它才各行独立。
+TrayProxyFor(prog) {
+    return (*) => ProxyMenu(prog)
+}
+
 BuildTrayMenu() {
     global gProgs
 
@@ -1331,7 +1345,7 @@ BuildTrayMenu() {
 
     ; 每个程序一行：点它 = 弹它的原生菜单
     for p in gProgs
-        A_TrayMenu.Add(StatusDot(p) "  " p.ShowName, (*) => ProxyMenu(p))
+        A_TrayMenu.Add(StatusDot(p) "  " p.ShowName, TrayProxyFor(p))
 
     A_TrayMenu.Add()
     A_TrayMenu.Add("全部启动", (*) => StartAll())
@@ -1342,6 +1356,10 @@ BuildTrayMenu() {
     A_TrayMenu.Default := "管理页面"      ; 左键单击默认项（配合 ClickCount:=1）
     A_TrayMenu.ClickCount := 1            ; 单击即触发默认项
     A_TrayMenu.Add()
+    ; Hub 自己的开机自启开关（勾选态 = 注册表里那一项现在在不在，每次右键重建时实时读）
+    A_TrayMenu.Add("Hub 开机自启", (*) => ToggleHubAutostart())
+    if HubAutostartExists()
+        A_TrayMenu.Check("Hub 开机自启")
     A_TrayMenu.Add("编辑配置", (*) => EditConfigFile())
     A_TrayMenu.Add("查看日志", (*) => ViewLog())
     A_TrayMenu.Add("重载配置", (*) => ReloadHub())
@@ -2076,6 +2094,87 @@ RemoveHubAutostart() {
     try RegDelete(RunKeyPath(), HubRunValueName())
 }
 
+; 把"Hub 自己要不要开机自启"记进 ini 的 [Hub] Autostart 并回读（只有托盘菜单的开关会写；缺省 = 开）。
+; 返回 false = 没落盘：调用方据此决定要不要继续动注册表。
+SetHubAutostartWanted(on) {
+    global gHubCfg, gCfgPath
+
+    gHubCfg["Autostart"] := on       ; 内存里先记下用户这一次的选择（本次运行期内以它为准）
+    want := on ? "1" : "0"
+    try IniWrite(want, gCfgPath, "Hub", "Autostart")
+    catch as e {
+        Log("写 [Hub] Autostart 失败: " e.Message)
+        return false
+    }
+    got := ""
+    try got := IniRead(gCfgPath, "Hub", "Autostart", "")
+    if got != want {
+        Log("[Hub] Autostart 回读校验失败：期望 " want " 实际 " got)
+        return false
+    }
+    return true
+}
+
+; Hub 现在管不管开机自启：注册表里有它的自启项，或者用户没把它关掉。
+; 只有"管"的时候 Hub 才有资格接管 / 收回子程序的自启项。
+HubManagesBoot() {
+    global gHubCfg
+    return HubAutostartExists() || gHubCfg["Autostart"]
+}
+
+; 托盘菜单「Hub 开机自启」。
+; 开 = 写 Run 项（命令与开机时一致）并回读校验；关 = 先确认再删。
+; 两个方向都记进 ini 的 [Hub] Autostart：关掉之后 --autostart 启动不再自动补写自启项
+; （否则重启一次 Hub 就被悄悄打开），要再开只能回到这里点。
+ToggleHubAutostart() {
+    global gProgs, gCfgPath
+
+    if !HubAutostartExists() {
+        if SetHubAutostart() {
+            SetHubAutostartWanted(true)
+            Log("Hub 开机自启已开启（托盘菜单）")
+            Notify("Hub 开机自启已开启：" RunKeyPath() " → " HubRunValueName())
+            ; Hub 重新负责开机启动：它关着期间子程序自己重建的自启项现在收回
+            ; （不收的话下次开机两套自启同时生效）
+            ReconcileLegacy()
+        } else {
+            Notify("Hub 开机自启开启失败：自启项没写进去或回读不一致，请看日志")
+        }
+        RefreshTrayMenu()
+        return
+    }
+
+    ; 关之前把后果说清楚：受管程序的自启项已经被 Hub 接管，Hub 不开机启动，它们也不会启动
+    names := ""
+    for p in gProgs {
+        if p.AutostartOnBoot && !p.HasProp("ConfigError")
+            names .= (names != "" ? "、" : "") p.ShowName
+    }
+    msg := "关闭后开机不再启动 Hub。"
+    if names != ""
+        msg .= "`n`n它们的自启已由 Hub 接管，届时也不会自启：`n  " names "`n（想把自启还给它们，请用管理页的「恢复原自启」）"
+    if MsgBox(msg "`n`n确定关闭 Hub 的开机自启吗？", APP_TITLE " — Hub 开机自启", "YesNo Icon! Default2") != "Yes"
+        return
+
+    ; 先把"用户要关"落盘并回读；落不了盘就不动注册表
+    ; （否则下次 --autostart 启动发现自启项不在又给补回来，等于没关）
+    if !SetHubAutostartWanted(false) {
+        Log("Hub 开机自启未关闭：[Hub] Autostart=0 没能写进配置文件，自启项保持原样")
+        Notify("Hub 开机自启未关闭：配置文件写不进去，请看日志（" gCfgPath "）")
+        return
+    }
+    RemoveHubAutostart()
+    if HubAutostartExists() {
+        Log("Hub 开机自启关闭失败：" HubRunValueName() " 项删除后仍在")
+        Notify("Hub 开机自启关闭失败：" HubRunValueName() " 项删不掉，请检查 " RunKeyPath())
+        RefreshTrayMenu()
+        return
+    }
+    Log("Hub 开机自启已关闭（托盘菜单），" HubRunValueName() " 项已删除")
+    Notify("Hub 开机自启已关闭：开机不再启动 Hub" (names != "" ? "，" names " 也不会自启" : ""))
+    RefreshTrayMenu()
+}
+
 HasLegacy(p) {
     if p.LegacyKind = "Run" {
         v := ""
@@ -2171,6 +2270,12 @@ MigrateLegacy() {
         Log("自启迁移：已完成（Migrated=1 且 " HubRunValueName() " 项在），跳过")
         return true
     }
+    if !HubManagesBoot() {
+        ; 用户在托盘菜单里关掉了 Hub 自启：不补写，也不接管任何旧自启项
+        ; （Hub 自己都不开机启动，没资格把子程序的自启拿走）
+        Log("自启迁移：Hub 自启已被用户关闭（[Hub] Autostart=0），不写 " HubRunValueName() " 项，旧自启项不动；要开请在托盘菜单点「Hub 开机自启」")
+        return true
+    }
     if gMigrated && !hubExists
         Log("自启迁移：Migrated=1 但 " HubRunValueName() " 项不见了（被删 / 回滚后残留），补做")
     if gNoMigrate {
@@ -2248,6 +2353,8 @@ ReconcileLegacy() {
 
     if !gMigrated
         return
+    if !HubManagesBoot()
+        return      ; Hub 自己都不开机启动：子程序自己的自启项是它们唯一的开机入口，不能收
 
     pending := []
     for p in gProgs {

@@ -1,4 +1,4 @@
-﻿param([string]$Only = 'S7,S8,S9,S10,S11,S12,S13,S14')
+﻿param([string]$Only = 'S7,S8,S9,S10,S11,S12,S13,S14,S15,S16', [int]$ExpectedChecks = 0)
 # Isolated regression for the revised AHK Hub (part 2): manager page, breaker, autostart migration/rollback (sandbox), menus.
 . "$PSScriptRoot\h.ps1"
 . "$PSScriptRoot\hg.ps1"
@@ -36,6 +36,19 @@ function RegVal([string]$Name) { (Get-Item $RKEY).GetValue($Name, $null, 'DoNotE
 function RegHas([string]$Name) { (Get-Item $RKEY).GetValueNames() -contains $Name }
 function IniText { [System.IO.File]::ReadAllText($INI, [System.Text.Encoding]::Unicode) }
 function Count-Of([string]$Text, [string]$Pattern) { ([regex]::Matches($Text, $Pattern)).Count }
+function HubAutostartIni {          # [Hub] Autostart in the sandbox ini ('' = key absent = on)
+    $sec = [regex]::Match((IniText), '(?ms)^\[Hub\].*?(?=^\[|\z)')
+    $k = [regex]::Match($sec.Value, '(?m)^Autostart=(.*)$')
+    if ($k.Success) { return $k.Groups[1].Value.Trim() } else { return '' }
+}
+function Set-HubAutostartIni([string]$Value) {
+    $text = [System.IO.File]::ReadAllText($INI, [System.Text.Encoding]::Unicode)
+    $sec = [regex]::Match($text, '(?ms)^\[Hub\].*?(?=^\[|\z)')
+    if (-not $sec.Success) { throw 'no [Hub] section' }
+    if ($sec.Value -match '(?m)^Autostart=') { $new = [regex]::Replace($sec.Value, '(?m)^Autostart=.*$', ('Autostart=' + $Value + "`r`n")) }
+    else { $new = '[Hub]' + "`r`n" + 'Autostart=' + $Value + $sec.Value.Substring(5) }
+    [System.IO.File]::WriteAllText($INI, $text.Replace($sec.Value, $new), [System.Text.Encoding]::Unicode)
+}
 function Close-ChildGracefully($Proc) {
     if ($Proc) {
         foreach ($w in [HubWin]::TopForPid([uint32]$Proc.Pid)) {
@@ -327,8 +340,8 @@ if (Want 'S12') {
   Start-Sleep -Milliseconds 400
   $t0 = (Get-LogText).Length
   Click-Button $g '弹它的菜单' | Out-Null
-  $appeared = Wait-Until { Get-MenuForPid $okc.Pid } 5000
-  Check 'S12 proxied native menu appeared (owned by the child)' $appeared
+  $appeared = Wait-MenuWin $okc.Pid 5000
+  Check 'S12 proxied native menu appeared (owned by the child)' ($null -ne $appeared)
   $m = Get-MenuForPid $okc.Pid
   if ($m) { Write-Host ('      child menu items: ' + (([LvRead]::MenuItems($m)) -join ' / ')) }
   Start-Sleep -Milliseconds 1200
@@ -363,16 +376,13 @@ if (Want 'S13') {
   Start-Sleep 9
   $hp = Get-HubProc
   $main = Get-HubMainHwnd $hp.Pid
-  [HubWin]::PostMessage($main, 0x404, [IntPtr]::Zero, [IntPtr]0x204) | Out-Null
-  [HubWin]::PostMessage($main, 0x404, [IntPtr]::Zero, [IntPtr]0x205) | Out-Null
-  $null = Wait-Until { Get-MenuForPid $hp.Pid } 5000
-  $m = Get-MenuForPid $hp.Pid
+  $m = (Open-TrayMenu $hp.Pid $main).Menu
   Check 'S13 tray menu opened after right-click' ($null -ne $m)
   $items = @()
   if ($m) { $items = [LvRead]::MenuItems($m); $idStop = [LvRead]::MenuItemId($m, '全部停止'); $idStart = [LvRead]::MenuItemId($m, '全部启动') }
   Write-Host ('      tray menu: ' + ($items -join ' / '))
   Check 'S13 menu lists programs with live dots' (($items -contains '●  OK测试') -and ($items -contains '○  EXE测试') -and ($items -contains '✖  坏路径')) 
-  Check 'S13 menu lists the commands' (($items -contains '全部停止') -and ($items -contains '全部启动') -and ($items -contains '管理页面') -and ($items -contains '退出'))
+  Check 'S13 menu lists the commands' (($items -contains '全部停止') -and ($items -contains '全部启动') -and ($items -contains '管理页面') -and ($items -contains 'Hub 开机自启') -and ($items -contains '退出'))
   if ($m) { Close-Menu $m }
   $null = Wait-Until { -not (Get-MenuForPid $hp.Pid) } 4000
   Check 'S13 menu closed again, hub alive' (((Get-HubProc).Pid -eq $hp.Pid) -and -not (Get-MenuForPid $hp.Pid))
@@ -384,10 +394,7 @@ if (Want 'S13') {
   Start-Sleep 12
   Check 'S13 全部停止: nothing relaunched within 12s' (-not (TestBed-Procs | Where-Object { $_.Pid -ne $hp.Pid }))
   # the menu is rebuilt on every right-click, so item ids must be read again; this also checks the live dots
-  [HubWin]::PostMessage($main, 0x404, [IntPtr]::Zero, [IntPtr]0x204) | Out-Null
-  [HubWin]::PostMessage($main, 0x404, [IntPtr]::Zero, [IntPtr]0x205) | Out-Null
-  $null = Wait-Until { Get-MenuForPid $hp.Pid } 5000
-  $m2 = Get-MenuForPid $hp.Pid
+  $m2 = (Open-TrayMenu $hp.Pid $main).Menu
   $items2 = @()
   if ($m2) { $items2 = [LvRead]::MenuItems($m2); $idStart = [LvRead]::MenuItemId($m2, '全部启动') }
   Write-Host ('      tray menu after 全部停止: ' + (($items2 | Select-Object -First 5) -join ' / '))
@@ -413,30 +420,236 @@ if (Want 'S14') {
   Start-Sleep 9
   $hp = Get-HubProc
   $main = Get-HubMainHwnd $hp.Pid
-  $full = 0; $opened = 0; $counts = @()
+  $full = 0; $opened = 0; $counts = @(); $disturbed = 0
   for ($round = 1; $round -le 12; $round++) {
-    [HubWin]::PostMessage($main, 0x404, [IntPtr]::Zero, [IntPtr]0x204) | Out-Null
-    [HubWin]::PostMessage($main, 0x404, [IntPtr]::Zero, [IntPtr]0x205) | Out-Null
-    $null = Wait-Until { Get-MenuForPid $hp.Pid } 5000
-    $m = Get-MenuForPid $hp.Pid
+    $r = Open-TrayMenu $hp.Pid $main
+    $m = $r.Menu
+    $disturbed += $r.Retries
     if ($m) {
       $opened++
       $items = @([LvRead]::MenuItems($m))
       $counts += $items.Count
-      if ($items.Count -eq 19 -and ($items -contains '●  OK测试')) { $full++ }
+      if ($items.Count -eq 20 -and ($items -contains '●  OK测试')) { $full++ }
       Close-Menu $m
       $null = Wait-Until { -not (Get-MenuForPid $hp.Pid) } 4000
     }
     Start-Sleep -Milliseconds 1200
   }
-  Write-Host ('      item counts per round: ' + ($counts -join ','))
+  Write-Host ('      item counts per round: ' + ($counts -join ',') + $(if ($disturbed) { '  (' + $disturbed + ' attempts disturbed by real user input, retried)' } else { '' }))
   Check 'S14 menu appeared every time' ($opened -eq 12) ('opened=' + $opened)
-  Check 'S14 menu was complete every time (19 items)' ($full -eq 12) ('full=' + $full)
+  Check 'S14 menu was complete every time (20 items)' ($full -eq 12) ('full=' + $full)
   Check 'S14 hub alive, no menu left open' (((Get-HubProc).Pid -eq $hp.Pid) -and -not (Get-MenuForPid $hp.Pid))
   Check 'S14 log: no menu refresh error' (-not ((Get-LogText) -match '刷新托盘菜单失败|未捕获异常'))
   Close-Hub | Out-Null
   Stop-TestBed
 }
 
-Write-Host ("`n==== part 2 result: " + $(if ($script:FAIL -eq 0) { 'ALL PASS' } else { $script:FAIL.ToString() + ' FAILED' }) + ' ====')
+# ---------- S15: tray menu switch for the Hub's own autostart (an "off" chosen by the user must survive --autostart restarts) ----------
+if (Want 'S15') {
+  Write-Host "`n=== S15 tray menu switch for the Hub's own autostart ==="
+  Reset-State
+  Set-Ini @{ ok = 1; exechild = 0; slow = 0; crash = 0 } -Migrated 1
+  Set-HubAutostartIni 1
+  Remove-Item 'HKCU:\Software\AHKHubTest' -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -Path $RKEY -Force | Out-Null                 # the key exists but holds no Hub value
+  Start-Hub -ExtraEnv $ENVS | Out-Null                   # plain start: no migration; registry still sandboxed
+  $null = Wait-Until { Get-ChildProc 'tests\ok.ahk' } 15000
+  Start-Sleep 6
+  $hp = Get-HubProc
+  $main = Get-HubMainHwnd $hp.Pid
+  function Open-Tray {
+    return (Open-TrayMenu $hp.Pid $main).Menu
+  }
+  # open the menu, read the item's current command id, close the menu, then fire it (ids change on every rebuild)
+  function Click-TrayItem([string]$Text) {
+    $m = Open-Tray
+    if (-not $m) { return $false }
+    $id = [LvRead]::MenuItemId($m, $Text)
+    Close-Menu $m
+    $null = Wait-Until { -not (Get-MenuForPid $hp.Pid) } 4000
+    if ([int64]$id -le 0 -or [int64]$id -ge 4294967295) { return $false }
+    [HubWin]::PostMessage($main, 0x0111, [IntPtr]([int]$id), [IntPtr]::Zero) | Out-Null
+    return $true
+  }
+  # (a) item present, unchecked while the Run value is absent
+  $unchecked = $false
+  $m = Open-Tray
+  $items = @()
+  if ($m) { $items = @([LvRead]::MenuItems($m)); $unchecked = -not [LvRead]::MenuChecked($m, 'Hub 开机自启'); Close-Menu $m }
+  Write-Host ('      tray menu: ' + ($items -join ' / '))
+  Check 'S15a menu has the Hub 开机自启 item' ($items -contains 'Hub 开机自启')
+  Check 'S15a unchecked while the Run value is absent' ($unchecked -and -not (RegHas 'TestHub'))
+  # (b) click -> on
+  $t0 = (Get-LogText).Length
+  $clicked = Click-TrayItem 'Hub 开机自启'
+  $on = Wait-Until { ((Get-LogText).Substring($t0)) -match 'Hub 开机自启已开启' } 6000
+  Check 'S15b clicking it turns the Hub autostart on (log)' ($clicked -and $on)
+  Check 'S15b Run value = hub command with --autostart' ((RegVal 'TestHub') -eq $HUBCMD) (RegVal 'TestHub')
+  Check 'S15b choice persisted: ini [Hub] Autostart=1' ((HubAutostartIni) -eq '1')
+  $chk = $false
+  $m = Open-Tray
+  if ($m) { $chk = [LvRead]::MenuChecked($m, 'Hub 开机自启'); Close-Menu $m }
+  Check 'S15b menu shows it checked now' $chk
+  # (c) click again -> confirmation; No changes nothing
+  $null = Click-TrayItem 'Hub 开机自启'
+  $null = Wait-Until { Get-DialogForPid $hp.Pid } 6000
+  $dt = Get-DialogText $hp.Pid
+  Check 'S15c turning it off asks first and names the programs that would stop autostarting' ($dt -match '确定关闭 Hub 的开机自启吗' -and $dt -match 'OK测试' -and $dt -notmatch 'EXE测试') ($dt)
+  $kept = $false
+  if ($dt) { Answer-Dialog $hp.Pid 7 | Out-Null; Start-Sleep -Milliseconds 800; $kept = (RegHas 'TestHub') -and ((HubAutostartIni) -eq '1') }
+  Check 'S15c answering No changes nothing' $kept
+  $chk = $false
+  $m = Open-Tray
+  if ($m) { $chk = [LvRead]::MenuChecked($m, 'Hub 开机自启'); Close-Menu $m }
+  Check 'S15c still checked after No' $chk
+  # (d) Yes -> off, remembered in the ini
+  $t1 = (Get-LogText).Length
+  $null = Click-TrayItem 'Hub 开机自启'
+  $null = Wait-Until { Get-DialogForPid $hp.Pid } 6000
+  Answer-Dialog $hp.Pid 6 | Out-Null
+  $off = Wait-Until { ((Get-LogText).Substring($t1)) -match 'Hub 开机自启已关闭' } 6000
+  Check 'S15d answering Yes turns it off (log)' $off
+  Check 'S15d Run value gone, ini [Hub] Autostart=0' (-not (RegHas 'TestHub') -and (HubAutostartIni) -eq '0')
+  $unchecked = $false
+  $m = Open-Tray
+  if ($m) { $unchecked = -not [LvRead]::MenuChecked($m, 'Hub 开机自启'); Close-Menu $m }
+  Check 'S15d unchecked again' $unchecked
+  $noErr = -not ((Get-LogText).Substring($t0) -match '未捕获异常')
+  Check 'S15d hub keeps running, no runtime error' (((Get-HubProc).Pid -eq $hp.Pid) -and $noErr)
+  # (e) the next --autostart start must not bring it back
+  Close-Hub | Out-Null
+  Stop-TestBed
+  Start-Hub -HubArgs @('--autostart','--no-start-children') -ExtraEnv $ENVS | Out-Null
+  Start-Sleep 4
+  $log = Get-LastRunLog
+  Check 'S15e a --autostart start does NOT bring it back after the user turned it off' (-not (RegHas 'TestHub') -and ($log -match 'Hub 自启已被用户关闭'))
+  Check 'S15e status block reports the state' ($log -match 'Hub 自启项: 无  （配置 \[Hub\] Autostart=0）')
+  Check 'S15e [Hub] Autostart is a known key (no "unknown key" warning)' (-not ($log -match '\[Hub\] 忽略未知配置项: Autostart'))
+  Close-Hub | Out-Null
+  # (f) while it is off, migration leaves the programs' own legacy entries alone
+  Seed-Legacy
+  Set-Ini @{ ok = 1 } -Migrated 0
+  Start-Hub -HubArgs @('--autostart','--no-start-children') -ExtraEnv $ENVS | Out-Null
+  Start-Sleep 4
+  $log = Get-LastRunLog
+  Check 'S15f while off, an --autostart start leaves the legacy entries alone' ((RegHas 'AhkHubTestOk') -and (RegHas 'ExpandOne') -and (Test-Path $LNK) -and -not (RegHas 'TestHub') -and -not (BackupDirs) -and ($log -match 'Hub 自启已被用户关闭'))
+  Close-Hub | Out-Null
+  # (g) while off, a program's own re-created autostart entry is left alone (it is then the program's only way to start at boot)
+  Remove-ItemProperty -Path $RKEY -Name 'ExpandOne' -ErrorAction SilentlyContinue
+  Remove-Item $LNK -Force -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $RKEY -Name 'AhkHubTestOk' -Value '"C:\new\ok.ahk" --newer' -Type String
+  Set-Ini @{ ok = 1; exechild = 0; slow = 0; crash = 0 } -Migrated 1
+  Start-Hub -ExtraEnv $ENVS | Out-Null                 # with children: the startup reconcile runs
+  $null = Wait-Until { Get-ChildProc 'tests\ok.ahk' } 15000
+  Start-Sleep 6
+  Check 'S15g while off, the hub leaves a program''s own autostart entry alone' (((RegVal 'AhkHubTestOk') -eq '"C:\new\ok.ahk" --newer') -and -not (BackupDirs))
+  # (h) back on from the menu -> that entry is reconciled right away (backed up first)
+  $hp = Get-HubProc
+  $main = Get-HubMainHwnd $hp.Pid
+  $null = Click-TrayItem 'Hub 开机自启'
+  $again = Wait-Until { RegHas 'TestHub' } 6000
+  Check 'S15h can be turned on again from the menu' ($again -and (HubAutostartIni) -eq '1')
+  $rec = Wait-Until { -not (RegHas 'AhkHubTestOk') } 8000
+  $bk = @(Get-ChildItem (Join-Path $T 'backup') -Recurse -Filter 'run-AhkHubTestOk.json' -ErrorAction SilentlyContinue)
+  Check 'S15h turning it on reconciles right away: backed up, then taken back' ($rec -and $bk.Count -eq 1 -and ([System.IO.File]::ReadAllText($bk[0].FullName)).Contains('Value="C:\new\ok.ahk" --newer')) ('backups=' + $bk.Count)
+  Close-Hub | Out-Null
+  Stop-TestBed
+  # (i) a value deleted by something else is still healed on the next --autostart start
+  Remove-ItemProperty -Path $RKEY -Name 'TestHub' -ErrorAction SilentlyContinue      # pretend a guard tool removed it
+  Start-Hub -HubArgs @('--autostart','--no-start-children') -ExtraEnv $ENVS | Out-Null
+  Start-Sleep 4
+  Check 'S15i a value deleted by something else is restored on the next --autostart start' ((RegHas 'TestHub') -and ((Get-LastRunLog) -match '补做'))
+  Close-Hub | Out-Null
+  Remove-Item 'HKCU:\Software\AHKHubTest' -Recurse -Force -ErrorAction SilentlyContinue
+  Stop-TestBed
+}
+
+# ---------- S16: every program row of the tray menu proxies ITS OWN program ----------
+# 2026-12-05, live machine: clicking any program row only logged "未捕获异常 ... (p)". The row callbacks closed
+# over the for-loop variable, which AHK un-sets when the loop ends. S13 only fires the command rows and S12 goes
+# through the manager page, so neither could see it: here the rows themselves are fired, two different ones.
+if (Want 'S16') {
+  Write-Host "`n=== S16 tray menu program rows: each row proxies its own program ==="
+  Reset-State
+  Set-Ini @{ ok = 1; exechild = 1; slow = 0; crash = 0 }
+  Start-Hub | Out-Null
+  $null = Wait-Until { Get-ChildProc 'tests\ok.ahk' } 15000
+  $null = Wait-Until { TestBed-Procs | Where-Object { $_.Name -eq 'ok-exe.exe' } } 15000
+  Start-Sleep 9
+  $hp = Get-HubProc
+  $main = Get-HubMainHwnd $hp.Pid
+  $okc = Get-ChildProc 'tests\ok.ahk'
+  $exe = TestBed-Procs | Where-Object { $_.Name -eq 'ok-exe.exe' } | Select-Object -First 1
+  Check 'S16 setup: hub, script child and exe child running' ($hp -and $okc -and $exe)
+  function Tray-Open {
+    return (Open-TrayMenu $hp.Pid $main).Menu
+  }
+  # open the menu, read the row's current command id (the dot prefix is ignored), close the menu, fire the row
+  function Tray-Fire([string]$Name) {
+    $m = Tray-Open
+    if (-not $m) { return $false }
+    $id = [LvRead]::MenuItemId($m, $Name)
+    Close-Menu $m
+    $null = Wait-Until { -not (Get-MenuForPid $hp.Pid) } 4000
+    if ([int64]$id -le 0 -or [int64]$id -ge 4294967295) { return $false }
+    [HubWin]::PostMessage($main, 0x0111, [IntPtr]([int]$id), [IntPtr]::Zero) | Out-Null
+    return $true
+  }
+  # (a) the first row opens the menu of the script child
+  $t0 = (Get-LogText).Length
+  $f1 = Tray-Fire 'OK测试'
+  $a1 = Wait-MenuWin $okc.Pid 6000
+  Check 'S16a row「OK测试」opens the menu of the script child' ($f1 -and $a1)
+  $m = Get-MenuForPid $okc.Pid
+  if ($m) { Write-Host ('      script child menu: ' + (([LvRead]::MenuItems($m)) -join ' / ')); Close-Menu $m }
+  $null = Wait-Until { -not (Get-MenuForPid $okc.Pid) } 4000
+  # (b) a different row opens the menu of the exe child, not the first program's again
+  $f2 = Tray-Fire 'EXE测试'
+  $b1 = Wait-MenuWin $exe.Pid 6000
+  Check 'S16b row「EXE测试」opens the menu of the exe child (not the first program again)' ($f2 -and $b1 -and -not (Get-MenuForPid $okc.Pid))
+  $m = Get-MenuForPid $exe.Pid
+  if ($m) { Write-Host ('      exe child menu: ' + (([LvRead]::MenuItems($m)) -join ' / ')); Close-Menu $m }
+  $null = Wait-Until { -not (Get-MenuForPid $exe.Pid) } 4000
+  # (c) the log names each program exactly once, in click order
+  Start-Sleep 1
+  $log = (Get-LogText).Substring($t0)
+  $i1 = $log.IndexOf('[ok] 代理弹出菜单')
+  $i2 = $log.IndexOf('[exechild] 代理弹出菜单')
+  $n = Count-Of $log '代理弹出菜单'
+  Check 'S16c log: each click proxied its own program, in order, nothing else' ($i1 -ge 0 -and $i2 -gt $i1 -and $n -eq 2) ('ok@' + $i1 + ' exechild@' + $i2 + ' proxies=' + $n)
+  # (d) the same row again (the menu was rebuilt in between): still its own program
+  $f3 = Tray-Fire 'OK测试'
+  $d1 = Wait-MenuWin $okc.Pid 6000
+  Check 'S16d the same row works again after a rebuild' ($f3 -and $d1)
+  $m = Get-MenuForPid $okc.Pid
+  if ($m) { Close-Menu $m }
+  $null = Wait-Until { -not (Get-MenuForPid $okc.Pid) } 4000
+  # (e) a row whose program is stopped and a row with a config error: a notice, no exception, nothing proxied
+  $g = Open-Manager $hp.Pid
+  Select-Row $g 1 | Out-Null
+  Start-Sleep -Milliseconds 400
+  Click-Button $g '停止' | Out-Null
+  $stopped = Wait-Until { -not (Get-ChildProc 'tests\ok.ahk') } 8000
+  Close-Page $g
+  Check 'S16e setup: OK测试 stopped from the manager page' $stopped
+  $t4 = (Get-LogText).Length
+  $f4 = Tray-Fire 'OK测试'
+  $f5 = Tray-Fire '坏路径'
+  Start-Sleep 2
+  $log4 = (Get-LogText).Substring($t4)
+  Check 'S16e stopped row and error row: no exception, nothing proxied' ($f4 -and $f5 -and -not ($log4 -match '未捕获异常') -and -not ($log4 -match '代理弹出菜单') -and -not (Get-MenuForPid $hp.Pid))
+  # (f) overall
+  $all = (Get-LogText).Substring($t0)
+  Check 'S16f no runtime error in the whole scenario' (-not ($all -match '未捕获异常'))
+  Check 'S16f hub alive, same process, no menu left open' (((Get-HubProc).Pid -eq $hp.Pid) -and -not (Get-MenuForPid $hp.Pid) -and -not (Get-MenuForPid $exe.Pid))
+  Close-Hub | Out-Null
+  Stop-TestBed
+}
+
+if ($script:TRAY_DISTURBED) { Write-Host ("`nNOTE: " + $script:TRAY_DISTURBED + ' attempt(s) to open the tray menu showed no menu because real user input arrived while it was opening; they were retried and are not counted as failures.') }
+Write-Host ("`n==== part 2 result: " + $(if ($script:FAIL -eq 0) { 'ALL PASS' } else { $script:FAIL.ToString() + ' FAILED' }) + ' (' + $script:CHECKS + ' checks) ====')
+if ($ExpectedChecks -gt 0 -and $script:CHECKS -ne $ExpectedChecks) {
+    Write-Host ("!! only {0} of the expected {1} checks gave a verdict: a Check call did not run (look for an error above)" -f $script:CHECKS, $ExpectedChecks)
+    if ($script:FAIL -eq 0) { exit 99 }      # not a FAIL count: run-all.ps1 reports it separately
+}
 exit $script:FAIL

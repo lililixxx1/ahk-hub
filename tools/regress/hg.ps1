@@ -16,6 +16,7 @@ public class LvRead {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetMenuStringW(IntPtr hmenu, int id, StringBuilder s, int nmax, uint flags);
   [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr hmenu);
   [DllImport("user32.dll")] public static extern uint GetMenuItemID(IntPtr hmenu, int pos);
+  [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr hmenu, int id, uint flags);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathNameW(string shortPath, StringBuilder longPath, uint bufLen);
@@ -128,6 +129,19 @@ public class LvRead {
     }
     return 0xFFFFFFFF;
   }
+
+  // is the item with this text check-marked (MF_CHECKED = 0x0008)?
+  public static bool MenuChecked(IntPtr menuWnd, string text) {
+    IntPtr hm = SendMessage(menuWnd, 0x01E1, IntPtr.Zero, IntPtr.Zero);
+    int n = GetMenuItemCount(hm);
+    for (int i = 0; i < n; i++) {
+      var sb = new StringBuilder(256);
+      GetMenuStringW(hm, i, sb, 256, 0x400);
+      string t = sb.ToString().Trim();
+      if (t == text || t.EndsWith("  " + text)) return (GetMenuState(hm, i, 0x400) & 0x0008) != 0;
+    }
+    return false;
+  }
 }
 "@
 
@@ -175,6 +189,50 @@ function Get-MenuForPid([int]$ProcPid) {
 function Close-Menu([IntPtr]$Menu) {
     [HubWin]::PostMessage($Menu, 0x0100, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
     [HubWin]::PostMessage($Menu, 0x0101, [IntPtr]0x1B, [IntPtr]::Zero) | Out-Null
+}
+
+# ---- popup menus versus the person at the keyboard ----
+# Every menu the tests open pops up AT THE CURSOR, and a click or key press by whoever is using the computer
+# closes it at once. 2026-12-05, with someone clicking every couple of seconds: polling every 250 ms (Wait-Until)
+# missed 2 of 12 menus in S14 although the Hub was fine, and a missed menu in S15/S16 means the click on the row is
+# never sent. So menus are polled fast, an attempt during which real user input arrived is not a verdict about the
+# Hub (it is retried and only counted), and only an attempt with NO input at all that shows no menu is a real miss.
+$script:TRAY_DISTURBED = 0
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class HubIn {
+  [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  public static uint LastInputTick() { var l = new LASTINPUTINFO(); l.cbSize = (uint)Marshal.SizeOf(l); GetLastInputInfo(ref l); return l.dwTime; }
+}
+"@
+
+function Wait-MenuWin([int]$ProcPid, [int]$TimeoutMs = 5000) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $m = Get-MenuForPid $ProcPid
+        if ($m) { return $m }
+        Start-Sleep -Milliseconds 15
+    }
+    return $null
+}
+
+# right-click the hub's tray icon by message and return @{ Menu = hwnd or $null; Retries = n }
+function Open-TrayMenu([int]$HubPid, [IntPtr]$Main, [int]$Attempts = 3) {
+    for ($i = 1; $i -le $Attempts; $i++) {
+        $last = [HubIn]::LastInputTick()
+        [HubWin]::PostMessage($Main, 0x404, [IntPtr]::Zero, [IntPtr]0x204) | Out-Null
+        [HubWin]::PostMessage($Main, 0x404, [IntPtr]::Zero, [IntPtr]0x205) | Out-Null
+        $m = Wait-MenuWin $HubPid 5000
+        $inputDuring = ([HubIn]::LastInputTick() -ne $last)
+        if (-not $m -and $inputDuring) { $m = Get-MenuForPid $HubPid }     # shown late: take it rather than queue a second right-click
+        if ($m) { return @{ Menu = $m; Retries = ($i - 1) } }
+        if (-not $inputDuring) { return @{ Menu = $null; Retries = ($i - 1) } }
+        $script:TRAY_DISTURBED++
+        Start-Sleep -Milliseconds 800
+    }
+    return @{ Menu = $null; Retries = $Attempts }
 }
 
 function Get-DialogForPid([int]$ProcPid) {
