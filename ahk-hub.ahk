@@ -21,7 +21,7 @@ Persistent
 ; ============================================================
 
 APP_TITLE := "AHK Hub"
-VERSION := "0.1.3"
+VERSION := "0.1.4"
 
 ; 第二实例 → 首实例 的转发消息号（WM_APP+1）：wParam=1 表示"打开管理页"
 HUB_MSG := 0x8001
@@ -179,6 +179,9 @@ Main() {
 
     ; 首实例：接收第二实例的转发（打开管理页）
     OnMessage(HUB_MSG, OnHubMsg)
+    ; 子程序的通知（0.1.4）：它们被 #NoTrayIcon 隐藏了图标，内置 TrayTip 静默，
+    ; 注入文件里的桩把内容经 WM_COPYDATA 发到这里，由 Hub 的托盘图标统一显示。
+    OnMessage(0x4A, OnChildNotify)
     ; 托盘消息：右键抬起时重建菜单，让状态圆点是实时的
     OnMessage(0x404, OnTrayMsg)
     OnExit(OnHubExit)
@@ -332,6 +335,53 @@ OnHubMsg(wParam, lParam, msg, hwnd) {
         ShowManager()
 }
 
+; 子程序通知的接收端（0.1.4）。数据由注入文件里的 TrayTip 桩发出，格式：
+;   <脚本名> ␁ 标题 ␁ 选项 ␁ 正文      （Chr(1) 作分隔符；正文放最后，含 Chr(1) 也不会拆错）
+; 为什么要绕这一道：被 Hub 拉起的脚本都带 #NoTrayIcon，A_IconHidden=1，而官方文档
+; lib/TrayTip.md 明写「脚本没有托盘图标时 TrayTip 无效」——子程序自己的通知全部静默。
+; 改由宿主显示，气泡归属 Hub 图标（内容里带脚本名，用户仍知道是谁在说话）。
+; WM_COPYDATA 的 lpData 指向调用进程的缓冲区，只在处理期间有效，必须先拷出来再用。
+OnChildNotify(wParam, lParam, msg, hwnd) {
+    try {
+        size := NumGet(lParam, A_PtrSize, "UInt")        ; cbData，字节数
+        ptr := NumGet(lParam, A_PtrSize * 2, "Ptr")     ; lpData
+        if !size || !ptr
+            return true                                  ; 收到就必须应答，否则发送方可能报错
+        payload := StrGet(ptr, size // 2, "UTF-16")
+        parts := StrSplit(payload, Chr(1), , 4)
+        if parts.Length < 4
+            return true
+        srcName := parts[1], tipTitle := parts[2], tipOpts := parts[3], tipText := parts[4]
+
+        ; 选项透传：只取图标档位，声音/大图标一律按默认（子程序管不了宿主的声音设置）。
+        ; 选项可能是整数（1/2/3）也可能是字符串（"Iconi Mute" 这类），两种都要认；
+        ; 直接 Integer(...) 遇字符串会抛异常，所以按位数与关键字分别判定。
+        ; 官方档位：Iconi=1(信息) / Icon!=2(警告) / Iconx=3(错误)。关键字不区分大小写。
+        opts := 0
+        try {
+            if (tipOpts ~= "^\s*\d+\s*$")
+                opts := Integer(tipOpts)
+            else if InStr(tipOpts, "Iconx")
+                opts := 3
+            else if InStr(tipOpts, "Icon!")
+                opts := 2
+            else if InStr(tipOpts, "Iconi")
+                opts := 1
+        } catch {
+            opts := 0
+        }
+        if opts < 0 || opts > 3
+            opts := 0
+
+        Notify(tipText, opts, tipTitle = "" ? srcName : srcName " — " tipTitle)
+        Log("[通知] " srcName " → " (tipTitle = "" ? "（无标题）" : tipTitle) " / " SubStr(tipText, 1, 120))
+    } catch as e {
+        ; 通知本身出错绝不能弹框（会在子程序的 SendMessage 上卡住 1 秒，还可能连环失败）
+        try Log("子程序通知处理失败: " e.Message)
+    }
+    return true
+}
+
 ; ---- 日志 ----
 
 Log(msg) {
@@ -347,8 +397,9 @@ HubTip() {
 }
 
 ; 托盘气泡（AHK v2 的签名是 Text, Title, Options）
-Notify(msg, opts := 0) {
-    try TrayTip(msg, APP_TITLE, opts)
+; title 留空 = 用 APP_TITLE（Hub 自己的通知）；子程序转发来的通知带脚本名前缀，见 OnChildNotify
+Notify(msg, opts := 0, title := "") {
+    try TrayTip(msg, title = "" ? APP_TITLE : title, opts)
 }
 
 SafeModeAlert() {
@@ -920,10 +971,60 @@ PreFile() => A_ScriptDir "\hub-pre.ahk"
 
 ; 注入前置文件的内容（硬编码，自愈用；不要在 hub-pre.ahk 里放其它东西，见 PLAN §2.2 边界约束）
 ; AHK v2 字符串里双引号用 "" 转义，不是 \"
+;
+; 为什么必须有 TrayTip 转发桩（0.1.4）：
+; #NoTrayIcon 让子脚本 A_IconHidden=1，而官方文档 lib/TrayTip.md 明写「脚本没有托盘图标时
+; TrayTip 无效」——于是 Hub 拉起的脚本（dsh-web-tray 的一键更新结果、web-monitor 的告警）
+; 一律静默，用户以为程序卡住了。实测（2026-12-14）：同一个脚本不带 /include 时能收到
+; Shell_NotifyIcon 的 NIN_BALLOONSHOW(1026)，带 /include 时一条都没有。
+; 修法：在注入文件里把内置 TrayTip 换成同名桩（v2 允许脚本函数覆盖内置函数），
+; 参数签名保持一致，内容打包成 WM_COPYDATA 发给宿主，由宿主的托盘图标显示。
+; ⚠️ 由此新增一条边界约束：子脚本自己不得再定义名为 TrayTip 的函数（会报
+; "This function declaration conflicts with an existing Func"，实测）。
 PreFileContent() {
     q := Chr(34)
     return "#NoTrayIcon`r`n"
         . "EnvSet(" q "AHKMANAGED" q ", " q "1" q ")`r`n"
+        . "`r`n"
+        . "; ---- 通知转发桩：子脚本没有托盘图标，TrayTip 必然静默；改由宿主统一显示 ----`r`n"
+        . "; 参数与内置函数一致（Text, Title, Options）；内容经 WM_COPYDATA 交宿主，`r`n"
+        . "; 宿主不在（AHK_HUB_PATH 为空 / 找不到窗口）时静默丢弃，行为与原来一致。`r`n"
+        . "TrayTip(Text := " q q ", Title := " q q ", Options := 0) {`r`n"
+        . "    try {`r`n"
+        . "        if (Text = " q q " && Title = " q q ")`r`n"
+        . "            return                  `; 空调用 = 要求本地隐藏，本进程无图标可隐藏`r`n"
+        . "        hub := EnvGet(" q "AHK_HUB_PATH" q ")`r`n"
+        . "        if (hub = " q q ")`r`n"
+        . "            return`r`n"
+        . "        prefix := hub " q " - AutoHotkey v" q "`r`n"
+        . "        target := 0`r`n"
+        . "        DetectHiddenWindows(true)   `; 宿主主窗口是隐藏窗口：查找和发送都要开着`r`n"
+        . "        try {`r`n"
+        . "            for h in WinGetList(" q "ahk_class AutoHotkey" q ") {`r`n"
+        . "                t := " q q "`r`n"
+        . "                try t := WinGetTitle(h)`r`n"
+        . "                if (SubStr(t, 1, StrLen(prefix)) = prefix) {`r`n"
+        . "                    target := h`r`n"
+        . "                    break`r`n"
+        . "                }`r`n"
+        . "            }`r`n"
+        . "            if !target`r`n"
+        . "                return`r`n"
+        . "            `; 顺序 = 名字 ␁ 标题 ␁ 选项 ␁ 正文：正文放最后，里面就算有 Chr(1) 也不会拆错`r`n"
+        . "            payload := A_ScriptName Chr(1) Title Chr(1) String(Options) Chr(1) Text`r`n"
+        . "            cd := Buffer(A_PtrSize * 3, 0)`r`n"
+        . "            NumPut(" q "Ptr" q ", 0, cd, 0)`r`n"
+        . "            NumPut(" q "UInt" q ", (StrLen(payload) + 1) * 2, cd, A_PtrSize)`r`n"
+        . "            NumPut(" q "Ptr" q ", StrPtr(payload), cd, A_PtrSize * 2)`r`n"
+        . "            `; WM_COPYDATA：必须 SendMessage（PostMessage 时缓冲区可能先被释放）`r`n"
+        . "            SendMessage(0x4A, 0, cd, , " q "ahk_id " q " target, , , , 1000)`r`n"
+        . "        } finally {`r`n"
+        . "            DetectHiddenWindows(false)`r`n"
+        . "        }`r`n"
+        . "    } catch {`r`n"
+        . "        `; 通知失败绝不能拦住调用方（更新收尾等关键路径就在调用点之后）`r`n"
+        . "    }`r`n"
+        . "}`r`n"
 }
 
 ; 原子写入：先写 .tmp 再 FileMove 覆盖，避免子进程读到半写入文件（PLAN Q3）
@@ -1042,17 +1143,23 @@ StartOneInner(p) {
     ; exe 类子程序靠环境变量 AHKMANAGED=1 自己隐藏图标；脚本类靠 /include 的 hub-pre.ahk 在自己进程里设。
     ; 子进程继承 Hub 的环境，所以启动前设、启动后立刻清掉（不让"按原方式启动"误继承）。
     ; 2026-12-04 审核修正：原来 Hub 从没设过这个变量，由 Hub 拉起的 exe 图标根本不会隐藏。
+    ;
+    ; AHK_HUB_PATH（0.1.4）：注入文件里的 TrayTip 转发桩靠它定位宿主主窗口。
+    ; 子脚本没有托盘图标 → 内置 TrayTip 静默（官方 lib/TrayTip.md），通知必须转给 Hub 才看得见。
     EnvSet("AHKMANAGED", "1")
+    EnvSet("AHK_HUB_PATH", A_ScriptFullPath)
     pid := 0
     try {
         ; AHK v2 Run 支持输出 pid；不经过 shell，所以 /include 不会被 MSYS 改写
         Run(cmd, workDir, , &pid)
     } catch as e {
         EnvSet("AHKMANAGED", "")
+        EnvSet("AHK_HUB_PATH", "")
         Log("[" p.Name "] 启动失败: " e.Message " | 命令: " cmd)
         return {ok: false, msg: "Run 失败: " e.Message}
     }
     EnvSet("AHKMANAGED", "")
+    EnvSet("AHK_HUB_PATH", "")
 
     if !pid
         return {ok: false, msg: "Run 未返回 PID"}

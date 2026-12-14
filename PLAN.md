@@ -164,7 +164,44 @@ if EnvGet("AHKMANAGED") {
 | 单纯的函数/类定义（不执行） | 任何顶层可执行语句（会在子脚本的 `Auto-execute` 段之前执行，打乱顺序） |
 | | `SetTimer` / `OnMessage` / `OnExit`（会与子脚本冲突） |
 
-**当前 `hub-pre.ahk` 只有两行**，完全安全。以后要扩展必须复核这条约束。
+**当前 `hub-pre.ahk` 的内容**（0.1.4 起）：`#NoTrayIcon` + `EnvSet("AHKMANAGED","1")` + 一个 `TrayTip` 转发桩（见下一节）。以后要扩展必须复核这条约束。
+
+#### 2.2.1 `TrayTip` 转发桩（0.1.4，修"子程序通知消失"）
+
+**现象**：由 Hub 拉起的脚本（`dsh-web-tray` 点「一键更新 dsh」、`web-monitor` 告警、`BossKey` 提示）不再弹任何气泡通知。日志一切正常，只是"看起来什么都没发生"。
+
+**根因**（官方文档 `lib/TrayTip.md` 第 94 行原话）：
+> TrayTip has no effect if the script lacks a [tray icon] (via `#NoTrayIcon` or `A_IconHidden := true`).
+
+注入文件里的 `#NoTrayIcon` 让子脚本 `A_IconHidden=1`（这正是 Hub 想要的：托盘只剩 Hub 一个图标），代价是**子脚本的 `TrayTip` 变成空操作**。两个需求直接冲突。
+
+**实测证据**（2026-12-14，用 `OnMessage(0x404)` 监听 `Shell_NotifyIcon` 回调）：
+
+| 场景 | `A_IconHidden` | `NIN_BALLOONSHOW`(1026) |
+|---|---|---|
+| 不带 `/include` 直接跑 | 0 | ✅ 收到 |
+| 带 `/include "hub-pre.ahk"` | 1 | ❌ 一条都没有 |
+
+**修法**：注入文件里把内置 `TrayTip` 换成同名桩（AHK v2 允许脚本函数覆盖内置函数，见 `Functions.md:565`），签名保持一致 `(Text, Title, Options)`，内容打包成 `WM_COPYDATA` 发给宿主，由**宿主的**托盘图标显示（Host 的 `A_IconHidden=0`，能正常弹）。
+
+- 找不到宿主（`AHK_HUB_PATH` 为空 / 窗口不在）→ 静默丢弃，退化成原来的行为，不会报错
+- 整段包在 `try/catch`：通知失败绝不能拦住调用方（`FinishUpdate` 等关键路径就在调用点之后）
+- 载荷格式：`<脚本名> ␁ 标题 ␁ 选项 ␁ 正文`（`Chr(1)` 分隔；正文放最后，含 `Chr(1)` 也不会拆错，实测 1000 字正文与内嵌分隔符均完好）
+- 宿主侧 `OnMessage(0x4A, OnChildNotify)` 接住，用 `Notify(text, opts, "<脚本名> — <标题>")` 显示，并记一行日志
+- **选项两种形态都要认**：子脚本可能传整数（`1/2/3`）也可能传字符串（`"Iconi Mute"`）。`Integer()` 遇字符串会抛异常（`requires a Number, but received a String`，实测），所以先按纯数字正则判断，再按关键字 `Iconx`/`Icon!`/`Iconi` 映射到 `3/2/1`（`InStr` 默认大小写不敏感）。声音与「大图标」档位一律不转发——子程序管不了宿主的声音设置。
+
+**由此新增的边界约束**：
+1. 子脚本**不得**自己再定义名为 `TrayTip` 的函数（实测报 `This function declaration conflicts with an existing Func`，子脚本直接起不来）
+2. 宿主必须在 `StartOne` 时 `EnvSet("AHK_HUB_PATH", A_ScriptFullPath)`，启动后立刻清掉（和 `AHKMANAGED` 同样处理）
+3. 转发依赖宿主主窗口标题 `<脚本全路径> - AutoHotkey v…`（同 `HubTitlePrefix()`），改标题格式会断链
+
+**写字符串时的一个坑**（实测）：AHK v2 把"空格 + ASCII 分号"当作注释起点，**即使它出现在字符串字面量里**。`PreFileContent()` 里要生成带注释的代码文本时，必须写成 `` `; ``（反引号转义）：
+
+```
+a := "x ; y"      ; ❌ 语法错误 Missing """
+a := "x`;y"       ; ✅ 分号与前面字符紧贴也行
+a := "x `; y"     ; ✅ 转义后空格也能留
+```
 
 | 程序 | 声明 | 重复启动时的行为 | 宿主要怎么做 |
 |---|---|---|---|
