@@ -341,42 +341,61 @@ OnHubMsg(wParam, lParam, msg, hwnd) {
 ; lib/TrayTip.md 明写「脚本没有托盘图标时 TrayTip 无效」——子程序自己的通知全部静默。
 ; 改由宿主显示，气泡归属 Hub 图标（内容里带脚本名，用户仍知道是谁在说话）。
 ; WM_COPYDATA 的 lpData 指向调用进程的缓冲区，只在处理期间有效，必须先拷出来再用。
+;
+; ⚠️ cbData / lpData 都是【发送方】填的，不可信（WM_COPYDATA 无鉴权，任何同用户进程都能发）。
+; 若照着对方自报的长度去 StrGet，伪造一个巨大的 cbData 就能让本进程访问违例直接消失
+; （官方 StrGet.htm：「Specifying an incorrect length may ... cause an access violation」；
+; try/catch 挡不住访问违例）。审核实测：伪造 cbData=4MB 配 4KB 缓冲区，接收端进程直接没了。
+; 因此必须先夹上界再读：本功能的载荷是「脚本名+标题+选项+正文」，正常远小于 8KB（正文上限
+; 255 字 + 63 字标题），给到 64KB 已有充足余量；UTF-16 还必须是偶数字节。
 OnChildNotify(wParam, lParam, msg, hwnd) {
     try {
-        size := NumGet(lParam, A_PtrSize, "UInt")        ; cbData，字节数
-        ptr := NumGet(lParam, A_PtrSize * 2, "Ptr")     ; lpData
-        if !size || !ptr
+        cbData := NumGet(lParam, A_PtrSize, "UInt")      ; 发送方自报的字节数（不可信）
+        ptr := NumGet(lParam, A_PtrSize * 2, "Ptr")      ; 发送方给的缓冲区指针（不可信）
+        if !cbData || !ptr
             return true                                  ; 收到就必须应答，否则发送方可能报错
-        payload := StrGet(ptr, size // 2, "UTF-16")
+        if (cbData > 65536) || (cbData & 1)
+            return true                                  ; 超界或非偶数（畸形/伪造）：直接丢弃
+        payload := StrGet(ptr, cbData // 2, "UTF-16")
         parts := StrSplit(payload, Chr(1), , 4)
         if parts.Length < 4
             return true
         srcName := parts[1], tipTitle := parts[2], tipOpts := parts[3], tipText := parts[4]
 
-        ; 选项透传：只取图标档位，声音/大图标一律按默认（子程序管不了宿主的声音设置）。
-        ; 选项可能是整数（1/2/3）也可能是字符串（"Iconi Mute" 这类），两种都要认；
-        ; 直接 Integer(...) 遇字符串会抛异常，所以按位数与关键字分别判定。
-        ; 官方档位：Iconi=1(信息) / Icon!=2(警告) / Iconx=3(错误)。关键字不区分大小写。
-        opts := 0
+        ; 选项透传。官方 TrayTip 的 Options 既可能是整数（位组合）也可能是字符串
+        ; （"Iconi Mute" 这类空格分隔的关键字）。两个来源都要认：
+        ;   - 图标档位（低 2 位）：0 无 / 1 信息 / 2 警告 / 3 错误
+        ;   - Mute(0x10)=不发声：转发时保留，子程序的静音意图不该被宿主改掉
+        ; web-monitor 真实传的就是 0x10（TrayTip(msg, title, 0x10)），丢掉会让它的
+        ; 每条告警都突然出声——这是行为回归，不是小事。
+        ; 注意 Integer() 遇字符串会抛异常（实测 requires a Number），两条路径要分开。
+        wantMute := false
+        iconLvl := 0
         try {
-            if (tipOpts ~= "^\s*\d+\s*$")
-                opts := Integer(tipOpts)
-            else if InStr(tipOpts, "Iconx")
-                opts := 3
-            else if InStr(tipOpts, "Icon!")
-                opts := 2
-            else if InStr(tipOpts, "Iconi")
-                opts := 1
+            if (tipOpts ~= "^\s*\d+\s*$") {           ; 纯数字：按位拆
+                n := Integer(tipOpts)
+                iconLvl := n & 3
+                wantMute := (n & 0x10) != 0
+            } else {                                   ; 字符串：按关键字认
+                if InStr(tipOpts, "Iconx")
+                    iconLvl := 3
+                else if InStr(tipOpts, "Icon!")
+                    iconLvl := 2
+                else if InStr(tipOpts, "Iconi")
+                    iconLvl := 1
+                wantMute := InStr(tipOpts, "Mute") ? true : false
+            }
         } catch {
-            opts := 0
+            iconLvl := 0, wantMute := false
         }
-        if opts < 0 || opts > 3
-            opts := 0
+        if (iconLvl < 0) || (iconLvl > 3)
+            iconLvl := 0
+        opts := iconLvl + (wantMute ? 16 : 0)
 
         Notify(tipText, opts, tipTitle = "" ? srcName : srcName " — " tipTitle)
         Log("[通知] " srcName " → " (tipTitle = "" ? "（无标题）" : tipTitle) " / " SubStr(tipText, 1, 120))
     } catch as e {
-        ; 通知本身出错绝不能弹框（会在子程序的 SendMessage 上卡住 1 秒，还可能连环失败）
+        ; 通知本身出错绝不能弹框（会在子程序的 SendMessage 上卡住，还可能连环失败）
         try Log("子程序通知处理失败: " e.Message)
     }
     return true
@@ -998,7 +1017,7 @@ PreFileContent() {
         . "            return`r`n"
         . "        prefix := hub " q " - AutoHotkey v" q "`r`n"
         . "        target := 0`r`n"
-        . "        DetectHiddenWindows(true)   `; 宿主主窗口是隐藏窗口：查找和发送都要开着`r`n"
+        . "        prevDHW := DetectHiddenWindows(true)   `; 宿主主窗口是隐藏窗口：查找+发送都要开着`r`n"
         . "        try {`r`n"
         . "            for h in WinGetList(" q "ahk_class AutoHotkey" q ") {`r`n"
         . "                t := " q q "`r`n"
@@ -1017,9 +1036,10 @@ PreFileContent() {
         . "            NumPut(" q "UInt" q ", (StrLen(payload) + 1) * 2, cd, A_PtrSize)`r`n"
         . "            NumPut(" q "Ptr" q ", StrPtr(payload), cd, A_PtrSize * 2)`r`n"
         . "            `; WM_COPYDATA：必须 SendMessage（PostMessage 时缓冲区可能先被释放）`r`n"
-        . "            SendMessage(0x4A, 0, cd, , " q "ahk_id " q " target, , , , 1000)`r`n"
+        . "            `; 超时 500ms：宿主被长时间 Sleep 时宁可丢一条通知，也别把调用方卡太久`r`n"
+        . "            SendMessage(0x4A, 0, cd, , " q "ahk_id " q " target, , , , 500)`r`n"
         . "        } finally {`r`n"
-        . "            DetectHiddenWindows(false)`r`n"
+        . "            DetectHiddenWindows(prevDHW)   `; 还原成调用方原来的设置，别污染子脚本`r`n"
         . "        }`r`n"
         . "    } catch {`r`n"
         . "        `; 通知失败绝不能拦住调用方（更新收尾等关键路径就在调用点之后）`r`n"
@@ -1322,7 +1342,10 @@ StartStandalone(p) {
     cmd := BuildCmdLine(p, false)
     workDir := p.WorkDir != "" ? p.WorkDir : DirOf(p.Path)
     pid := 0
+    ; 与 StartOneInner 对称地把两个注入标记都清掉：这里是"按原方式启动"（回滚用），
+    ; 子进程不该继承任何一个，否则它的 TrayTip 桩会把通知发回宿主，行为就不再是"原方式"。
     EnvSet("AHKMANAGED", "")
+    EnvSet("AHK_HUB_PATH", "")
     try Run(cmd, workDir, , &pid)
     catch as e {
         Log("[" p.Name "] 按原方式启动失败: " e.Message)

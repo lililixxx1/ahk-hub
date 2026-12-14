@@ -168,10 +168,9 @@ if EnvGet("AHKMANAGED") {
 
 #### 2.2.1 `TrayTip` 转发桩（0.1.4，修"子程序通知消失"）
 
-**现象**：由 Hub 拉起的脚本（`dsh-web-tray` 点「一键更新 dsh」、`web-monitor` 告警、`BossKey` 提示）不再弹任何气泡通知。日志一切正常，只是"看起来什么都没发生"。
+**现象**：由 Hub 拉起的**脚本版**子程序（`dsh-web-tray` 点「一键更新 dsh」、`web-monitor` 告警）不再弹任何气泡通知。日志一切正常，只是"看起来什么都没发生"。
 
-**根因**（官方文档 `lib/TrayTip.md` 第 94 行原话）：
-> TrayTip has no effect if the script lacks a [tray icon] (via `#NoTrayIcon` or `A_IconHidden := true`).
+**根因**（AHK 官方 `TrayTip` 文档：「TrayTip has no effect if the script lacks a tray icon (via `#NoTrayIcon` or `A_IconHidden := true`)」——本机 `AutoHotkey.chm` 的 `lib/TrayTip.htm` 对应当前版本措辞略有出入，但结论一致，以实测为准）：
 
 注入文件里的 `#NoTrayIcon` 让子脚本 `A_IconHidden=1`（这正是 Hub 想要的：托盘只剩 Hub 一个图标），代价是**子脚本的 `TrayTip` 变成空操作**。两个需求直接冲突。
 
@@ -182,13 +181,28 @@ if EnvGet("AHKMANAGED") {
 | 不带 `/include` 直接跑 | 0 | ✅ 收到 |
 | 带 `/include "hub-pre.ahk"` | 1 | ❌ 一条都没有 |
 
+**⚠️ 覆盖范围：只修了脚本版，`BossKey`（exe）没有修。**
+`BuildCmdLine` 只有 `Type=script` 才推 `/include`；编译版 exe（`BossKey.exe`）拿不到注入桩，它靠 `BossKey.ahk:20-21` 的 `A_IconHidden := true` 隐藏图标，`TrayTip` 因此**仍然静默**。要修必须改 `BossKey.ahk` 加同样的转发逻辑并重新用 Ahk2Exe 编译。这是一个已知的未覆盖项，不是有意省略。
+
 **修法**：注入文件里把内置 `TrayTip` 换成同名桩（AHK v2 允许脚本函数覆盖内置函数，见 `Functions.md:565`），签名保持一致 `(Text, Title, Options)`，内容打包成 `WM_COPYDATA` 发给宿主，由**宿主的**托盘图标显示（Host 的 `A_IconHidden=0`，能正常弹）。
 
 - 找不到宿主（`AHK_HUB_PATH` 为空 / 窗口不在）→ 静默丢弃，退化成原来的行为，不会报错
 - 整段包在 `try/catch`：通知失败绝不能拦住调用方（`FinishUpdate` 等关键路径就在调用点之后）
 - 载荷格式：`<脚本名> ␁ 标题 ␁ 选项 ␁ 正文`（`Chr(1)` 分隔；正文放最后，含 `Chr(1)` 也不会拆错，实测 1000 字正文与内嵌分隔符均完好）
 - 宿主侧 `OnMessage(0x4A, OnChildNotify)` 接住，用 `Notify(text, opts, "<脚本名> — <标题>")` 显示，并记一行日志
-- **选项两种形态都要认**：子脚本可能传整数（`1/2/3`）也可能传字符串（`"Iconi Mute"`）。`Integer()` 遇字符串会抛异常（`requires a Number, but received a String`，实测），所以先按纯数字正则判断，再按关键字 `Iconx`/`Icon!`/`Iconi` 映射到 `3/2/1`（`InStr` 默认大小写不敏感）。声音与「大图标」档位一律不转发——子程序管不了宿主的声音设置。
+- **选项两种形态都要认**：子脚本可能传整数（位组合）也可能传字符串（`"Iconi Mute"`）。`Integer()` 遇字符串会抛异常（`requires a Number, but received a String`，实测），两条路径分开判。
+  - 数字路径按位拆：低 2 位 = 图标档（`& 3`），`0x10` = Mute
+  - 字符串路径按关键字：`Iconx`/`Icon!`/`Iconi` → `3/2/1`，含 `Mute` → 不发声
+  - **Mute 必须转发**：`web-monitor.ahk` 真实传的是 `TrayTip(msg, title, 0x10)`，丢掉会让它每条告警都突然出声——这是行为回归
+  - 大图标(32) 与「tray icon」档(4) 不转发（对气泡外观无意义，且 4 会改变通知归属表现）
+
+**健壮性（审核后加固，均为实测/文档依据）**：
+
+1. **接收端必须夹 `cbData` 上界**。`cbData`/`lpData` 是发送方填的，`WM_COPYDATA` 无鉴权，任何同用户进程都能发。照着对方自报长度 `StrGet` 会越界读——审核实测伪造 `cbData=4MB` 配 4KB 缓冲区，**接收端进程直接消失**（访问违例，`try/catch` 拦不住）。现加固：`cbData > 65536` 或非偶数一律丢弃（本功能载荷上限约 8KB，64KB 余量充足）。
+2. **`DetectHiddenWindows` 必须保存/还原**。该设置是**全局**的，不是线程局部；注入文件是"往任意子脚本里塞代码"，若子脚本自己开着它，一次 `TrayTip` 就会把它永久关掉。改为 `prevDHW := DetectHiddenWindows(true)` … `finally DetectHiddenWindows(prevDHW)`。
+3. **`SendMessage` 超时 500ms**（原 1000ms）。宿主有多处 `Sleep(2000)`（`StartChildren`）；超时抛 `TimeoutError` 会丢一条通知，但不该把调用方卡太久。
+4. **`StartStandalone` 也要清 `AHK_HUB_PATH`**，与 `StartOneInner` 对称——否则回滚启动的子进程会把通知发回宿主，不再是"原方式"。
+
 
 **由此新增的边界约束**：
 1. 子脚本**不得**自己再定义名为 `TrayTip` 的函数（实测报 `This function declaration conflicts with an existing Func`，子脚本直接起不来）
